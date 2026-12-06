@@ -1068,13 +1068,14 @@ io.on('connection', (socket) => {
     const image = data && typeof data.image === 'string' ? data.image : '';
     if (!message && !image) return;
 
-   broadcastMessage({
+    broadcastMessage({
       type: 'chat',
       sender,
       senderSocketId: socket.id,
       message,
       image,
     });
+  });
 
   socket.on('kick_user', (targetId) => {
     const requester = onlineWebUsers.get(socket.id);
