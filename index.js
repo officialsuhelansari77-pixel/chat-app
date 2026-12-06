@@ -12,9 +12,11 @@ const io = new Server(server, {
 
 const PORT = process.env.PORT || 41234;
 const HOST = '0.0.0.0';
+const ROOM_CODE = String(process.env.ROOM_CODE || '272224').trim();
+const ADMIN_SECRET = String(process.env.ADMIN_SECRET || 'myadminsecret').trim();
 
 let hostName = 'Redbox';
-const onlineWebUsers = new Map(); // socket.id -> username
+const onlineWebUsers = new Map(); // socket.id -> { name, isAdmin, joined }
 const udpPeers = new Map(); // "ip:port" -> { address, port, name }
 const chatHistory = []; // keeps last 100 messages/events
 const MAX_HISTORY = 100;
@@ -28,16 +30,22 @@ function nowTime() {
 }
 
 function getOnlineList() {
-  const webList = Array.from(onlineWebUsers.entries()).map(([id, name]) => ({
-    id,
-    name,
-    type: 'web',
-  }));
+  const webList = Array.from(onlineWebUsers.entries())
+    .filter(([, u]) => u.joined)
+    .map(([id, u]) => ({
+      id,
+      name: u.name,
+      isAdmin: Boolean(u.isAdmin),
+      type: 'web',
+    }));
+
   const udpList = Array.from(udpPeers.entries()).map(([key, peer]) => ({
     id: key,
     name: peer.name || key,
+    isAdmin: false,
     type: 'udp',
   }));
+
   return [...webList, ...udpList];
 }
 
@@ -68,14 +76,14 @@ app.get('/', (req, res) => {
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body {
       margin: 0;
-      background: #0b1120;
+      background: radial-gradient(circle at top left, #172554 0%, #0b1120 55%, #020617 100%);
       color: #f8fafc;
       display: flex;
       flex-direction: column;
       height: 100vh;
     }
     header {
-      background: #111827;
+      background: rgba(17, 24, 39, 0.92);
       border-bottom: 1px solid #1f2937;
       padding: 12px 16px;
       display: flex;
@@ -83,9 +91,18 @@ app.get('/', (req, res) => {
       align-items: center;
       gap: 10px;
       flex-wrap: wrap;
+      backdrop-filter: blur(8px);
     }
     .brand { font-weight: 700; font-size: 16px; color: #38bdf8; }
-    .user-controls { display: flex; gap: 8px; align-items: center; }
+    .role-badge {
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
+    .user-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     input, button {
       border-radius: 8px;
       border: 1px solid #334155;
@@ -96,14 +113,48 @@ app.get('/', (req, res) => {
     button { background: #2563eb; color: #fff; border: none; cursor: pointer; font-weight: 600; }
     button:hover { opacity: 0.92; }
 
+    /* Room Lock Gate */
+    #lock-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.92);
+      backdrop-filter: blur(8px);
+      z-index: 20000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    #lock-overlay.hidden { display: none; }
+    .lock-card {
+      width: 100%;
+      max-width: 390px;
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 14px;
+      padding: 22px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    }
+    .lock-card h2 { margin: 0 0 6px; font-size: 18px; color: #f8fafc; }
+    .lock-card p { margin: 0 0 16px; font-size: 13px; color: #94a3b8; }
+    .lock-field { margin-bottom: 12px; }
+    .lock-field label { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 5px; }
+    .lock-field input { width: 100%; }
+    .lock-error {
+      margin-top: 10px;
+      font-size: 13px;
+      color: #f87171;
+      min-height: 18px;
+    }
+
     .main-layout {
       display: flex;
       flex: 1;
       min-height: 0;
     }
     .sidebar {
-      width: 250px;
-      background: #0f172a;
+      width: 260px;
+      background: rgba(15, 23, 42, 0.85);
       border-right: 1px solid #1e293b;
       padding: 12px;
       overflow-y: auto;
@@ -139,7 +190,8 @@ app.get('/', (req, res) => {
       gap: 10px;
     }
     .msg {
-      background: #1e293b;
+      background: rgba(30, 41, 59, 0.92);
+      border: 1px solid rgba(148, 163, 184, 0.12);
       padding: 10px 12px;
       border-radius: 10px;
       max-width: 75%;
@@ -147,6 +199,7 @@ app.get('/', (req, res) => {
     }
     .msg.system {
       background: transparent;
+      border: none;
       color: #94a3b8;
       font-size: 12px;
       text-align: center;
@@ -159,7 +212,7 @@ app.get('/', (req, res) => {
       display: flex;
       gap: 8px;
       padding: 12px;
-      background: #111827;
+      background: rgba(17, 24, 39, 0.92);
       border-top: 1px solid #1f2937;
     }
     #msgInput { flex: 1; }
@@ -257,11 +310,40 @@ app.get('/', (req, res) => {
   </style>
 </head>
 <body>
+  <!-- Room Lock Gate -->
+  <div id="lock-overlay">
+    <form id="lockForm" class="lock-card">
+      <h2>${hostName} Room Lock</h2>
+      <p>Enter your name and Room Code to join (or Admin Key for admin access).</p>
+
+      <div class="lock-field">
+        <label for="lockNameInput">Your Name</label>
+        <input id="lockNameInput" type="text" placeholder="Your name" maxlength="24" required />
+      </div>
+
+      <div class="lock-field">
+        <label for="lockCodeInput">Room Code</label>
+        <input id="lockCodeInput" type="password" placeholder="Enter room code" />
+      </div>
+
+      <div class="lock-field">
+        <label for="lockAdminInput">Admin Key (Optional)</label>
+        <input id="lockAdminInput" type="password" placeholder="Admin secret key" />
+      </div>
+
+      <button type="submit" style="width:100%;">Unlock & Join</button>
+      <div id="lockError" class="lock-error"></div>
+    </form>
+  </div>
+
   <header>
-    <div class="brand">${hostName}</div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <div class="brand">${hostName}</div>
+      <span id="roleBadge" class="role-badge">Locked</span>
+    </div>
     <div class="user-controls">
       <input id="nameInput" type="text" placeholder="Your name" maxlength="24" />
-      <button id="saveNameBtn" type="button">Join / Update</button>
+      <button id="saveNameBtn" type="button">Save Name</button>
     </div>
   </header>
 
@@ -312,6 +394,14 @@ app.get('/', (req, res) => {
   <script src="/socket.io/socket.io.js"></script>
   <script>
     const socket = io();
+    const lockOverlay = document.getElementById('lock-overlay');
+    const lockForm = document.getElementById('lockForm');
+    const lockNameInput = document.getElementById('lockNameInput');
+    const lockCodeInput = document.getElementById('lockCodeInput');
+    const lockAdminInput = document.getElementById('lockAdminInput');
+    const lockError = document.getElementById('lockError');
+    const roleBadge = document.getElementById('roleBadge');
+
     const nameInput = document.getElementById('nameInput');
     const saveNameBtn = document.getElementById('saveNameBtn');
     const usersListEl = document.getElementById('usersList');
@@ -335,22 +425,59 @@ app.get('/', (req, res) => {
     const callTimerEl = document.getElementById('call-timer');
     const shareScreenBtn = document.getElementById('shareScreenBtn');
 
-    let myName = localStorage.getItem('chat_username') || '';
-    if (myName) nameInput.value = myName;
+    const NAME_STORAGE_KEY = 'redbox_saved_username';
+    let myName = localStorage.getItem(NAME_STORAGE_KEY) || '';
+    let isAdminUser = false;
+    let isUnlocked = false;
 
-    function getMyUsername() {
-      const val = (nameInput.value || myName || 'WebUser').trim().slice(0, 24) || 'WebUser';
-      myName = val;
-      localStorage.setItem('chat_username', val);
-      return val;
+    if (myName) {
+      nameInput.value = myName;
+      lockNameInput.value = myName;
     }
 
-    socket.on('connect', () => {
-      socket.emit('join', getMyUsername());
+    function getCleanName(raw) {
+      return String(raw || '').trim().slice(0, 24) || 'WebUser';
+    }
+
+    lockForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const chosenName = getCleanName(lockNameInput.value || myName);
+      myName = chosenName;
+      localStorage.setItem(NAME_STORAGE_KEY, chosenName);
+      nameInput.value = chosenName;
+      lockError.textContent = '';
+
+      socket.emit('join_room', {
+        username: chosenName,
+        roomCode: lockCodeInput.value.trim(),
+        adminKey: lockAdminInput.value.trim(),
+      });
+    });
+
+    socket.on('join_error', (msg) => {
+      isUnlocked = false;
+      lockError.textContent = msg || 'Invalid room code. Access denied.';
+      lockOverlay.classList.remove('hidden');
+    });
+
+    socket.on('join_success', ({ username, isAdmin }) => {
+      isUnlocked = true;
+      isAdminUser = Boolean(isAdmin);
+      myName = username || myName;
+      localStorage.setItem(NAME_STORAGE_KEY, myName);
+      nameInput.value = myName;
+      roleBadge.textContent = isAdminUser ? 'Admin' : 'Member';
+      lockOverlay.classList.add('hidden');
     });
 
     saveNameBtn.onclick = () => {
-      socket.emit('join', getMyUsername());
+      const updated = getCleanName(nameInput.value);
+      myName = updated;
+      localStorage.setItem(NAME_STORAGE_KEY, updated);
+      lockNameInput.value = updated;
+      if (isUnlocked) {
+        socket.emit('update_name', updated);
+      }
     };
 
     function appendMessage(item) {
@@ -390,13 +517,20 @@ app.get('/', (req, res) => {
 
     socket.on('chat-message', appendMessage);
 
-    socket.on('kicked', () => {
-      alert('You were removed from the chat.');
-      location.reload();
+    socket.on('kicked', (msg) => {
+      alert(msg || 'You were removed from the chat.');
+      isUnlocked = false;
+      lockOverlay.classList.remove('hidden');
+      lockCodeInput.value = '';
+      lockAdminInput.value = '';
     });
 
     chatForm.addEventListener('submit', (e) => {
       e.preventDefault();
+      if (!isUnlocked) {
+        lockOverlay.classList.remove('hidden');
+        return;
+      }
       const text = msgInput.value.trim();
       const file = photoInput.files && photoInput.files[0];
 
@@ -404,7 +538,7 @@ app.get('/', (req, res) => {
         const reader = new FileReader();
         reader.onload = () => {
           socket.emit('chat-message', {
-            sender: getMyUsername(),
+            sender: myName || getCleanName(nameInput.value),
             message: text,
             image: reader.result,
           });
@@ -417,7 +551,7 @@ app.get('/', (req, res) => {
 
       if (!text) return;
       socket.emit('chat-message', {
-        sender: getMyUsername(),
+        sender: myName || getCleanName(nameInput.value),
         message: text,
       });
       msgInput.value = '';
@@ -502,16 +636,38 @@ app.get('/', (req, res) => {
       if (incomingCardEl) incomingCardEl.style.display = 'none';
     }
 
-    async function ensureLocalMedia() {
-      if (localStream) return localStream;
+    async function ensureLocalMedia(videoPreferred = true) {
+  if (localStream) return localStream;
+
+  if (videoPreferred) {
+    try {
       localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-      micEnabled = true;
-      camEnabled = true;
-      toggleMicBtn.textContent = 'Mute';
-      toggleCamBtn.textContent = 'Camera Off';
-      if (localVideoEl) localVideoEl.srcObject = localStream;
-      return localStream;
+    } catch (_) {
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     }
+  } else {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  }
+
+  const hasAudio = localStream.getAudioTracks().length > 0;
+  const hasVideo = localStream.getVideoTracks().length > 0;
+
+  micEnabled = hasAudio;
+  camEnabled = hasVideo;
+
+  toggleMicBtn.disabled = !hasAudio;
+  toggleCamBtn.disabled = !hasVideo;
+  toggleMicBtn.textContent = micEnabled ? 'Mute' : 'No Mic';
+  toggleCamBtn.textContent = camEnabled ? 'Camera Off' : 'No Cam';
+
+  if (localVideoEl && hasVideo) {
+    localVideoEl.srcObject = localStream;
+  } else if (localVideoEl) {
+    localVideoEl.srcObject = null;
+  }
+
+  return localStream;
+}
 
     function createPeer(targetId) {
       const pc = new RTCPeerConnection(rtcConfig);
@@ -529,7 +685,7 @@ app.get('/', (req, res) => {
     }
 
     async function startCall(targetId, targetName) {
-      if (!targetId || targetId === socket.id) return;
+      if (!isUnlocked || !targetId || targetId === socket.id) return;
       if (activePeerId || peerConnection) {
         alert('Aap pehle se kisi call mein hain.');
         return;
@@ -546,7 +702,7 @@ app.get('/', (req, res) => {
         await peerConnection.setLocalDescription(offer);
         socket.emit('webrtc-offer', {
           to: targetId,
-          callerName: getMyUsername(),
+          callerName: myName || 'WebUser',
           offer,
         });
       } catch (err) {
@@ -556,6 +712,7 @@ app.get('/', (req, res) => {
     }
 
     socket.on('webrtc-offer', (payload) => {
+      if (!isUnlocked) return;
       const { from, callerName } = payload || {};
       if (!from) return;
 
@@ -759,14 +916,14 @@ app.get('/', (req, res) => {
 
     socket.on('online-users', (users) => {
       usersListEl.innerHTML = '';
-      if (!Array.isArray(users)) return;
+      if (!Array.isArray(users) || !isUnlocked) return;
       users.forEach((u) => {
         if (u.id === socket.id) return;
         const row = document.createElement('div');
         row.className = 'user-item';
 
         const label = document.createElement('span');
-        label.textContent = u.name || u.id;
+        label.textContent = u.isAdmin ? (u.name || u.id) + ' (Admin)' : (u.name || u.id);
         row.appendChild(label);
 
         const actions = document.createElement('div');
@@ -781,12 +938,14 @@ app.get('/', (req, res) => {
           actions.appendChild(callBtn);
         }
 
-        const kickBtn = document.createElement('button');
-        kickBtn.className = 'btn-kick';
-        kickBtn.type = 'button';
-        kickBtn.textContent = 'Kick';
-        kickBtn.onclick = () => socket.emit('kick-user', u.id);
-        actions.appendChild(kickBtn);
+        if (isAdminUser) {
+          const kickBtn = document.createElement('button');
+          kickBtn.className = 'btn-kick';
+          kickBtn.type = 'button';
+          kickBtn.textContent = 'Kick';
+          kickBtn.onclick = () => socket.emit('kick_user', u.id);
+          actions.appendChild(kickBtn);
+        }
 
         row.appendChild(actions);
         usersListEl.appendChild(row);
@@ -800,31 +959,81 @@ app.get('/', (req, res) => {
 io.on('connection', (socket) => {
   socket.emit('history', chatHistory);
 
-  socket.on('join', (name) => {
+  socket.on('join_room', ({ username, roomCode, adminKey } = {}) => {
     const cleanName =
-      typeof name === 'string' && name.trim() ? name.trim().slice(0, 24) : 'WebUser';
-    const previousName = onlineWebUsers.get(socket.id);
-    onlineWebUsers.set(socket.id, cleanName);
+      typeof username === 'string' && username.trim()
+        ? username.trim().slice(0, 24)
+        : 'WebUser';
+
+    const cleanCode = typeof roomCode === 'string' ? roomCode.trim() : '';
+    const cleanAdmin = typeof adminKey === 'string' ? adminKey.trim() : '';
+    const isAdmin = Boolean(cleanAdmin && cleanAdmin === ADMIN_SECRET);
+    const hasValidCode = Boolean(cleanCode && cleanCode === ROOM_CODE);
+
+    if (!isAdmin && !hasValidCode) {
+      socket.emit('join_error', 'Invalid room code. Access denied.');
+      return;
+    }
+
+    const prev = onlineWebUsers.get(socket.id);
+    const wasJoined = Boolean(prev && prev.joined);
+
+    onlineWebUsers.set(socket.id, {
+      name: cleanName,
+      isAdmin,
+      joined: true,
+    });
+
+    socket.emit('join_success', {
+      username: cleanName,
+      isAdmin,
+    });
+
     emitOnlineUsers();
 
-    if (!previousName) {
+    if (!wasJoined) {
       broadcastMessage({
         type: 'system',
-        message: `${cleanName} joined the chat`,
+        message: isAdmin ? `Admin ${cleanName} joined the chat` : `${cleanName} joined the chat`,
       });
-    } else if (previousName !== cleanName) {
+    } else if (prev.name !== cleanName) {
       broadcastMessage({
         type: 'system',
-        message: `${previousName} is now ${cleanName}`,
+        message: `${prev.name} is now ${cleanName}`,
       });
     }
   });
 
+  socket.on('update_name', (newName) => {
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined) return;
+
+    const cleanName =
+      typeof newName === 'string' && newName.trim()
+        ? newName.trim().slice(0, 24)
+        : null;
+
+    if (!cleanName || cleanName === current.name) return;
+
+    const oldName = current.name;
+    current.name = cleanName;
+    onlineWebUsers.set(socket.id, current);
+    emitOnlineUsers();
+
+    broadcastMessage({
+      type: 'system',
+      message: `${oldName} is now ${cleanName}`,
+    });
+  });
+
   socket.on('chat-message', (data) => {
-    const sender =
-      onlineWebUsers.get(socket.id) ||
-      (data && typeof data.sender === 'string' && data.sender.trim()) ||
-      'WebUser';
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined) {
+      socket.emit('join_error', 'Please enter a valid room code first.');
+      return;
+    }
+
+    const sender = current.name || 'WebUser';
     const message = data && typeof data.message === 'string' ? data.message.trim() : '';
     const image = data && typeof data.image === 'string' ? data.image : '';
     if (!message && !image) return;
@@ -837,43 +1046,50 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('kick-user', (targetId) => {
-    if (!targetId) return;
+  socket.on('kick_user', (targetId) => {
+    const requester = onlineWebUsers.get(socket.id);
+    if (!requester || !requester.joined || !requester.isAdmin) return;
+    if (!targetId || targetId === socket.id) return;
+
     if (udpPeers.has(targetId)) {
       const peer = udpPeers.get(targetId);
       udpPeers.delete(targetId);
       emitOnlineUsers();
       broadcastMessage({
         type: 'system',
-        message: `${peer.name || targetId} was removed`,
+        message: `${peer.name || targetId} was removed by Admin`,
       });
       return;
     }
+
     const targetSocket = io.sockets.sockets.get(targetId);
     if (targetSocket) {
-      const targetName = onlineWebUsers.get(targetId) || 'User';
-      targetSocket.emit('kicked');
+      const targetUser = onlineWebUsers.get(targetId);
+      const targetName = (targetUser && targetUser.name) || 'User';
+      targetSocket.emit('kicked', 'You were removed from the chat room by Admin.');
       onlineWebUsers.delete(targetId);
       emitOnlineUsers();
       broadcastMessage({
         type: 'system',
-        message: `${targetName} was removed`,
+        message: `${targetName} was removed by Admin`,
       });
-      targetSocket.disconnect(true);
+      setTimeout(() => targetSocket.disconnect(true), 150);
     }
   });
 
   socket.on('webrtc-offer', ({ to, callerName, offer }) => {
-    if (!to || !offer) return;
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined || !to || !offer) return;
     io.to(to).emit('webrtc-offer', {
       from: socket.id,
-      callerName: callerName || onlineWebUsers.get(socket.id) || 'Someone',
+      callerName: callerName || current.name || 'Someone',
       offer,
     });
   });
 
   socket.on('webrtc-answer', ({ to, answer }) => {
-    if (!to || !answer) return;
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined || !to || !answer) return;
     io.to(to).emit('webrtc-answer', {
       from: socket.id,
       answer,
@@ -881,7 +1097,8 @@ io.on('connection', (socket) => {
   });
 
   socket.on('webrtc-ice', ({ to, candidate }) => {
-    if (!to || !candidate) return;
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined || !to || !candidate) return;
     io.to(to).emit('webrtc-ice', {
       from: socket.id,
       candidate,
@@ -889,19 +1106,22 @@ io.on('connection', (socket) => {
   });
 
   socket.on('end-call', ({ to }) => {
-    if (!to) return;
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined || !to) return;
     io.to(to).emit('end-call', { from: socket.id });
   });
 
   socket.on('disconnect', () => {
-    const leftName = onlineWebUsers.get(socket.id);
-    if (leftName) {
+    const leftUser = onlineWebUsers.get(socket.id);
+    if (leftUser && leftUser.joined) {
       onlineWebUsers.delete(socket.id);
       emitOnlineUsers();
       broadcastMessage({
         type: 'system',
-        message: `${leftName} left the chat`,
+        message: `${leftUser.name} left the chat`,
       });
+    } else {
+      onlineWebUsers.delete(socket.id);
     }
   });
 });
