@@ -454,37 +454,11 @@ app.get('/', (req, res) => {
       });
     });
 
-    .msg {
-      background: rgba(30, 41, 59, 0.92);
-      border: 1px solid rgba(148, 163, 184, 0.12);
-      padding: 10px 12px;
-      border-radius: 10px;
-      max-width: 75%;
-      word-wrap: break-word;
-    }
-    .msg.other {
-      align-self: flex-start;
-      background: rgba(30, 41, 59, 0.92);
-      border-bottom-left-radius: 3px;
-    }
-    .msg.self {
-      align-self: flex-end;
-      background: #1d4ed8;
-      border-color: #3b82f6;
-      border-bottom-right-radius: 3px;
-    }
-    .msg.self .msg-meta {
-      color: #dbeafe;
-    }
-    .msg.system {
-      align-self: center;
-      background: transparent;
-      border: none;
-      color: #94a3b8;
-      font-size: 12px;
-      text-align: center;
-      max-width: 100%;
-    }
+    socket.on('join_error', (msg) => {
+      isUnlocked = false;
+      lockError.textContent = msg || 'Invalid room code. Access denied.';
+      lockOverlay.classList.remove('hidden');
+    });
 
     socket.on('join_success', ({ username, isAdmin }) => {
       isUnlocked = true;
@@ -512,14 +486,10 @@ app.get('/', (req, res) => {
         div.className = 'msg system';
         div.textContent = '[' + (item.time || '') + '] ' + (item.message || '');
       } else {
-        const isMine =
-          (item.senderSocketId && socket.id && item.senderSocketId === socket.id) ||
-          (!item.senderSocketId && item.sender && myName && item.sender === myName);
-
-        div.className = isMine ? 'msg self' : 'msg other';
+        div.className = 'msg';
         const meta = document.createElement('div');
         meta.className = 'msg-meta';
-        meta.textContent = (isMine ? 'You (' + (item.sender || myName) + ')' : (item.sender || 'User')) + ' • ' + (item.time || '');
+        meta.textContent = (item.sender || 'User') + ' • ' + (item.time || '');
         div.appendChild(meta);
 
         if (item.message) {
@@ -537,7 +507,7 @@ app.get('/', (req, res) => {
       messagesEl.appendChild(div);
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
-      
+
     socket.on('history', (items) => {
       messagesEl.innerHTML = '';
       if (Array.isArray(items)) {
@@ -1067,10 +1037,10 @@ io.on('connection', (socket) => {
     const message = data && typeof data.message === 'string' ? data.message.trim() : '';
     const image = data && typeof data.image === 'string' ? data.image : '';
     if (!message && !image) return;
+
     broadcastMessage({
       type: 'chat',
       sender,
-      senderSocketId: socket.id,
       message,
       image,
     });
