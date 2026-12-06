@@ -67,8 +67,10 @@ function broadcastMessage(payload) {
     console.log(`\n[${fullPayload.timestamp}] ${fullPayload.name}: ${fullPayload.message}`);
   }
 
-  if (rl && typeof rl.prompt === 'function') {
-    rl.prompt(true);
+ if (rl && !rl.closed && process.stdin.isTTY && typeof rl.prompt === 'function') {
+    try {
+      rl.prompt(true);
+    } catch (_) {}
   }
 }
 
