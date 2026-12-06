@@ -1067,7 +1067,6 @@ io.on('connection', (socket) => {
     const message = data && typeof data.message === 'string' ? data.message.trim() : '';
     const image = data && typeof data.image === 'string' ? data.image : '';
     if (!message && !image) return;
-
     broadcastMessage({
       type: 'chat',
       sender,
