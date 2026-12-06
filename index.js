@@ -73,7 +73,103 @@ function broadcastMessage(payload) {
     } catch (_) {}
   }
 }
+const onlineUsers = new Map(); // socket.id -> { id, name }
 
+function getTimestamp() {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function broadcastOnlineUsers() {
+  const list = Array.from(onlineUsers.values());
+  io.emit('online-users', list);
+}
+
+io.on('connection', (socket) => {
+  // User join event (duplicate entry prevent karta hai)
+  socket.on('join-chat', (rawName) => {
+    const cleanName = String(rawName || 'Guest').trim().slice(0, 24) || 'Guest';
+    const alreadyPresent = onlineUsers.has(socket.id);
+
+    onlineUsers.set(socket.id, { id: socket.id, name: cleanName });
+    broadcastOnlineUsers();
+
+    if (!alreadyPresent) {
+      broadcastMessage({
+        type: 'system',
+        message: `${cleanName} joined the chat`,
+        timestamp: getTimestamp(),
+      });
+    }
+  });
+
+  // Remove / Kick user event
+  socket.on('remove-user', (targetSocketId) => {
+    if (!targetSocketId || targetSocketId === socket.id) return;
+
+    const targetUser = onlineUsers.get(targetSocketId);
+    if (!targetUser) return;
+
+    onlineUsers.delete(targetSocketId);
+    broadcastOnlineUsers();
+
+    broadcastMessage({
+      type: 'system',
+      message: `${targetUser.name} was removed from the chat`,
+      timestamp: getTimestamp(),
+    });
+
+    const targetSocket = io.sockets.sockets.get(targetSocketId);
+    if (targetSocket) {
+      targetSocket.emit('kicked', 'You were removed from the chat.');
+      targetSocket.disconnect(true);
+    }
+  });
+
+  // WebRTC Signaling Events (1-on-1 Video Call)
+  socket.on('webrtc-offer', ({ to, offer, callerName }) => {
+    if (!to || !offer) return;
+    io.to(to).emit('webrtc-offer', {
+      from: socket.id,
+      callerName: callerName || (onlineUsers.get(socket.id)?.name) || 'User',
+      offer,
+    });
+  });
+
+  socket.on('webrtc-answer', ({ to, answer }) => {
+    if (!to || !answer) return;
+    io.to(to).emit('webrtc-answer', {
+      from: socket.id,
+      answer,
+    });
+  });
+
+  socket.on('webrtc-ice-candidate', ({ to, candidate }) => {
+    if (!to || !candidate) return;
+    io.to(to).emit('webrtc-ice-candidate', {
+      from: socket.id,
+      candidate,
+    });
+  });
+
+  socket.on('end-call', ({ to }) => {
+    if (!to) return;
+    io.to(to).emit('end-call', { from: socket.id });
+  });
+
+  // Disconnect / Leave presence
+  socket.on('disconnect', () => {
+    const user = onlineUsers.get(socket.id);
+    if (user) {
+      onlineUsers.delete(socket.id);
+      broadcastOnlineUsers();
+      broadcastMessage({
+        type: 'system',
+        message: `${user.name} left the chat`,
+        timestamp: getTimestamp(),
+      });
+    }
+  });
+});
 app.get('/', (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -461,6 +557,345 @@ app.get('/', (req, res) => {
       appendMessage(data, true);
     });
   </script>
+  <style>
+  #presence-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    padding: 8px 12px;
+    background: #1e293b;
+    border-bottom: 1px solid #334155;
+  }
+  .user-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: #0f172a;
+    border: 1px solid #334155;
+    font-size: 13px;
+  }
+  .dot-online {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #22c55e;
+    display: inline-block;
+  }
+  .pill-btn {
+    border: none;
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 11px;
+    cursor: pointer;
+    color: #fff;
+  }
+  .btn-call { background: #2563eb; }
+  .btn-remove { background: #dc2626; }
+
+  #video-call-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.92);
+    z-index: 9999;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 16px;
+  }
+  .video-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    justify-content: center;
+    max-width: 900px;
+    width: 100%;
+  }
+  video {
+    width: 380px;
+    max-width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border-radius: 10px;
+    border: 1px solid #334155;
+    object-fit: cover;
+  }
+  .call-controls {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .ctrl-btn {
+    padding: 8px 14px;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    font-weight: 600;
+    color: #fff;
+    background: #334155;
+  }
+  .ctrl-hangup { background: #dc2626; }
+</style>
+
+<div id="presence-bar">
+  <strong>Online:</strong>
+  <div id="online-users-list" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+</div>
+
+<div id="video-call-modal">
+  <div id="call-status" style="font-size:15px;font-weight:600;">Connecting...</div>
+  <div class="video-grid">
+    <video id="remoteVideo" autoplay playsinline></video>
+    <video id="localVideo" autoplay playsinline muted></video>
+  </div>
+  <div class="call-controls">
+    <button id="toggleMicBtn" class="ctrl-btn" type="button">Mute Mic</button>
+    <button id="toggleCamBtn" class="ctrl-btn" type="button">Camera Off</button>
+    <button id="hangupBtn" class="ctrl-btn ctrl-hangup" type="button">End Call</button>
+  </div>
+</div>
+
+<script>
+  const onlineUsersListEl = document.getElementById('online-users-list');
+  const callModalEl = document.getElementById('video-call-modal');
+  const callStatusEl = document.getElementById('call-status');
+  const localVideoEl = document.getElementById('localVideo');
+  const remoteVideoEl = document.getElementById('remoteVideo');
+  const toggleMicBtn = document.getElementById('toggleMicBtn');
+  const toggleCamBtn = document.getElementById('toggleCamBtn');
+  const hangupBtn = document.getElementById('hangupBtn');
+
+  let peerConnection = null;
+  let localStream = null;
+  let activePeerId = null;
+  let micEnabled = true;
+  let camEnabled = true;
+
+  const rtcConfig = {
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+  };
+
+  function getMyUsername() {
+    const inputName = document.getElementById('usernameInput')?.value;
+    const labelName = document.querySelector('[data-username]')?.textContent;
+    return (window.currentUserName || inputName || labelName || 'PhoneUser').trim() || 'PhoneUser';
+  }
+
+  function joinRoomWithName() {
+    window.currentUserName = getMyUsername();
+    socket.emit('join-chat', window.currentUserName);
+  }
+
+  socket.on('connect', () => {
+    joinRoomWithName();
+  });
+
+  window.notifyNameUpdated = function (newName) {
+    window.currentUserName = (newName || 'PhoneUser').trim() || 'PhoneUser';
+    socket.emit('join-chat', window.currentUserName);
+  };
+
+  socket.on('online-users', (users) => {
+    if (!onlineUsersListEl) return;
+    onlineUsersListEl.innerHTML = '';
+
+    users.forEach((u) => {
+      const pill = document.createElement('span');
+      pill.className = 'user-pill';
+
+      const dot = document.createElement('span');
+      dot.className = 'dot-online';
+      pill.appendChild(dot);
+
+      const label = document.createElement('span');
+      label.textContent = u.id === socket.id ? `${u.name} (You)` : u.name;
+      pill.appendChild(label);
+
+      if (u.id !== socket.id) {
+        const callBtn = document.createElement('button');
+        callBtn.type = 'button';
+        callBtn.className = 'pill-btn btn-call';
+        callBtn.textContent = 'Video Call';
+        callBtn.onclick = () => startVideoCall(u.id, u.name);
+        pill.appendChild(callBtn);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'pill-btn btn-remove';
+        removeBtn.textContent = 'Remove';
+        removeBtn.onclick = () => {
+          if (confirm(`${u.name} ko chat se remove karna hai?`)) {
+            socket.emit('remove-user', u.id);
+          }
+        };
+        pill.appendChild(removeBtn);
+      }
+
+      onlineUsersListEl.appendChild(pill);
+    });
+  });
+
+  socket.on('kicked', (message) => {
+    cleanupCall();
+    alert(message || 'You were removed from the chat.');
+    location.reload();
+  });
+
+  async function ensureLocalMedia() {
+    if (localStream) return localStream;
+    localStream = await navigator.mediaDevices.getUserMedia({
+      video: true,
+      audio: true,
+    });
+    localVideoEl.srcObject = localStream;
+    micEnabled = true;
+    camEnabled = true;
+    toggleMicBtn.textContent = 'Mute Mic';
+    toggleCamBtn.textContent = 'Camera Off';
+    return localStream;
+  }
+
+  function createPeer(peerId) {
+    const pc = new RTCPeerConnection(rtcConfig);
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && activePeerId) {
+        socket.emit('webrtc-ice-candidate', {
+          to: activePeerId,
+          candidate: event.candidate,
+        });
+      }
+    };
+
+    pc.ontrack = (event) => {
+      if (event.streams && event.streams[0]) {
+        remoteVideoEl.srcObject = event.streams[0];
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
+        cleanupCall();
+      }
+    };
+
+    return pc;
+  }
+
+  async function startVideoCall(targetId, targetName) {
+    try {
+      activePeerId = targetId;
+      callModalEl.style.display = 'flex';
+      callStatusEl.textContent = `Calling ${targetName}...`;
+
+      const stream = await ensureLocalMedia();
+      peerConnection = createPeer(targetId);
+      stream.getTracks().forEach((track) => peerConnection.addTrack(track, stream));
+
+      const offer = await peerConnection.createOffer();
+      await peerConnection.setLocalDescription(offer);
+
+      socket.emit('webrtc-offer', {
+        to: targetId,
+        offer,
+        callerName: getMyUsername(),
+      });
+    } catch (err) {
+      alert('Camera/Mic access nahi mil paya: ' + (err.message || err));
+      cleanupCall();
+    }
+  }
+
+  socket.on('webrtc-offer', async ({ from, callerName, offer }) => {
+    const accept = confirm(`${callerName || 'Someone'} ka video call aa raha hai. Accept karna hai?`);
+    if (!accept) {
+      socket.emit('end-call', { to: from });
+      return;
+    }
+
+    try {
+      activePeerId = from;
+      callModalEl.style.display = 'flex';
+      callStatusEl.textContent = `In call with ${callerName || 'User'}`;
+
+      const stream = await ensureLocalMedia();
+      peerConnection = createPeer(from);
+      stream.getTracks().forEach((track) => peerConnection.addTrack(track, stream));
+
+      await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
+      const answer = await peerConnection.createAnswer();
+      await peerConnection.setLocalDescription(answer);
+
+      socket.emit('webrtc-answer', {
+        to: from,
+        answer,
+      });
+    } catch (err) {
+      alert('Call connect nahi ho paya: ' + (err.message || err));
+      cleanupCall();
+    }
+  });
+
+  socket.on('webrtc-answer', async ({ answer }) => {
+    if (!peerConnection) return;
+    await peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
+    callStatusEl.textContent = 'Connected';
+  });
+
+  socket.on('webrtc-ice-candidate', async ({ candidate }) => {
+    if (peerConnection && candidate) {
+      try {
+        await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (_) {}
+    }
+  });
+
+  socket.on('end-call', () => {
+    cleanupCall();
+  });
+
+  toggleMicBtn.onclick = () => {
+    if (!localStream) return;
+    micEnabled = !micEnabled;
+    localStream.getAudioTracks().forEach((t) => (t.enabled = micEnabled));
+    toggleMicBtn.textContent = micEnabled ? 'Mute Mic' : 'Unmute Mic';
+  };
+
+  toggleCamBtn.onclick = () => {
+    if (!localStream) return;
+    camEnabled = !camEnabled;
+    localStream.getVideoTracks().forEach((t) => (t.enabled = camEnabled));
+    toggleCamBtn.textContent = camEnabled ? 'Camera Off' : 'Camera On';
+  };
+
+  function cleanupCall() {
+    if (activePeerId) {
+      socket.emit('end-call', { to: activePeerId });
+    }
+    activePeerId = null;
+
+    if (peerConnection) {
+      peerConnection.close();
+      peerConnection = null;
+    }
+
+    if (localStream) {
+      localStream.getTracks().forEach((track) => track.stop());
+      localStream = null;
+    }
+
+    localVideoEl.srcObject = null;
+    remoteVideoEl.srcObject = null;
+    callModalEl.style.display = 'none';
+  }
+
+  hangupBtn.onclick = cleanupCall;
+</script>
 </body>
 </html>
   `);
