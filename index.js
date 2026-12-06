@@ -15,6 +15,10 @@ const HOST = '0.0.0.0';
 const ROOM_CODE = String(process.env.ROOM_CODE || '272224').trim();
 const ADMIN_SECRET = String(process.env.ADMIN_SECRET || 'myadminsecret').trim();
 
+const MAX_MESSAGE_LENGTH = 2000;
+const MAX_IMAGE_DATA_URL_LENGTH = 6 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME = /^data:image\/(png|jpe?g|gif|webp);base64,[a-zA-Z0-9+/=]+$/i;
+
 let hostName = 'Redbox';
 const onlineWebUsers = new Map(); // socket.id -> { name, isAdmin, joined }
 const udpPeers = new Map(); // "ip:port" -> { address, port, name }
@@ -27,6 +31,20 @@ function nowTime() {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+function sanitizePlainText(input, maxLen = MAX_MESSAGE_LENGTH) {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizeImageDataUrl(image) {
+  if (typeof image !== 'string' || !image) return '';
+  if (image.length > MAX_IMAGE_DATA_URL_LENGTH) return '';
+  return ALLOWED_IMAGE_MIME.test(image) ? image : '';
 }
 
 function getOnlineList() {
@@ -197,7 +215,22 @@ app.get('/', (req, res) => {
       max-width: 75%;
       word-wrap: break-word;
     }
+    .msg.other {
+      align-self: flex-start;
+      background: rgba(30, 41, 59, 0.92);
+      border-bottom-left-radius: 3px;
+    }
+    .msg.self {
+      align-self: flex-end;
+      background: #1d4ed8;
+      border-color: #3b82f6;
+      border-bottom-right-radius: 3px;
+    }
+    .msg.self .msg-meta {
+      color: #dbeafe;
+    }
     .msg.system {
+      align-self: center;
       background: transparent;
       border: none;
       color: #94a3b8;
@@ -455,9 +488,7 @@ app.get('/', (req, res) => {
     });
 
     socket.on('join_error', (msg) => {
-      isUnlocked = false;
-      lockError.textContent = msg || 'Invalid room code. Access denied.';
-      lockOverlay.classList.remove('hidden');
+      lockError.textContent = msg || 'Invalid room code.';
     });
 
     socket.on('join_success', ({ username, isAdmin }) => {
@@ -486,10 +517,17 @@ app.get('/', (req, res) => {
         div.className = 'msg system';
         div.textContent = '[' + (item.time || '') + '] ' + (item.message || '');
       } else {
-        div.className = 'msg';
+        const isMine =
+          (item.senderSocketId && socket.id && item.senderSocketId === socket.id) ||
+          (!item.senderSocketId && item.sender && myName && item.sender === myName);
+
+        div.className = isMine ? 'msg self' : 'msg other';
         const meta = document.createElement('div');
         meta.className = 'msg-meta';
-        meta.textContent = (item.sender || 'User') + ' • ' + (item.time || '');
+        meta.textContent =
+          (isMine ? 'You (' + (item.sender || myName) + ')' : (item.sender || 'User')) +
+          ' • ' +
+          (item.time || '');
         div.appendChild(meta);
 
         if (item.message) {
@@ -637,37 +675,37 @@ app.get('/', (req, res) => {
     }
 
     async function ensureLocalMedia(videoPreferred = true) {
-  if (localStream) return localStream;
+      if (localStream) return localStream;
 
-  if (videoPreferred) {
-    try {
-      localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-    } catch (_) {
-      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      if (videoPreferred) {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        } catch (_) {
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        }
+      } else {
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      }
+
+      const hasAudio = localStream.getAudioTracks().length > 0;
+      const hasVideo = localStream.getVideoTracks().length > 0;
+
+      micEnabled = hasAudio;
+      camEnabled = hasVideo;
+
+      toggleMicBtn.disabled = !hasAudio;
+      toggleCamBtn.disabled = !hasVideo;
+      toggleMicBtn.textContent = micEnabled ? 'Mute' : 'No Mic';
+      toggleCamBtn.textContent = camEnabled ? 'Camera Off' : 'No Cam';
+
+      if (localVideoEl && hasVideo) {
+        localVideoEl.srcObject = localStream;
+      } else if (localVideoEl) {
+        localVideoEl.srcObject = null;
+      }
+
+      return localStream;
     }
-  } else {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-  }
-
-  const hasAudio = localStream.getAudioTracks().length > 0;
-  const hasVideo = localStream.getVideoTracks().length > 0;
-
-  micEnabled = hasAudio;
-  camEnabled = hasVideo;
-
-  toggleMicBtn.disabled = !hasAudio;
-  toggleCamBtn.disabled = !hasVideo;
-  toggleMicBtn.textContent = micEnabled ? 'Mute' : 'No Mic';
-  toggleCamBtn.textContent = camEnabled ? 'Camera Off' : 'No Cam';
-
-  if (localVideoEl && hasVideo) {
-    localVideoEl.srcObject = localStream;
-  } else if (localVideoEl) {
-    localVideoEl.srcObject = null;
-  }
-
-  return localStream;
-}
 
     function createPeer(targetId) {
       const pc = new RTCPeerConnection(rtcConfig);
@@ -962,7 +1000,7 @@ io.on('connection', (socket) => {
   socket.on('join_room', ({ username, roomCode, adminKey } = {}) => {
     const cleanName =
       typeof username === 'string' && username.trim()
-        ? username.trim().slice(0, 24)
+        ? sanitizePlainText(username, 24)
         : 'WebUser';
 
     const cleanCode = typeof roomCode === 'string' ? roomCode.trim() : '';
@@ -979,13 +1017,13 @@ io.on('connection', (socket) => {
     const wasJoined = Boolean(prev && prev.joined);
 
     onlineWebUsers.set(socket.id, {
-      name: cleanName,
+      name: cleanName || 'WebUser',
       isAdmin,
       joined: true,
     });
 
     socket.emit('join_success', {
-      username: cleanName,
+      username: cleanName || 'WebUser',
       isAdmin,
     });
 
@@ -994,12 +1032,12 @@ io.on('connection', (socket) => {
     if (!wasJoined) {
       broadcastMessage({
         type: 'system',
-        message: isAdmin ? `Admin ${cleanName} joined the chat` : `${cleanName} joined the chat`,
+        message: isAdmin ? `Admin ${cleanName || 'WebUser'} joined the chat` : `${cleanName || 'WebUser'} joined the chat`,
       });
-    } else if (prev.name !== cleanName) {
+    } else if (prev.name !== (cleanName || 'WebUser')) {
       broadcastMessage({
         type: 'system',
-        message: `${prev.name} is now ${cleanName}`,
+        message: `${prev.name} is now ${cleanName || 'WebUser'}`,
       });
     }
   });
@@ -1008,18 +1046,14 @@ io.on('connection', (socket) => {
     const current = onlineWebUsers.get(socket.id);
     if (!current || !current.joined) return;
 
-    const cleanName =
-      typeof newName === 'string' && newName.trim()
-        ? newName.trim().slice(0, 24)
-        : null;
-
+    const cleanName = sanitizePlainText(newName, 24);
     if (!cleanName || cleanName === current.name) return;
 
     const oldName = current.name;
     current.name = cleanName;
     onlineWebUsers.set(socket.id, current);
-    emitOnlineUsers();
 
+    emitOnlineUsers();
     broadcastMessage({
       type: 'system',
       message: `${oldName} is now ${cleanName}`,
@@ -1033,17 +1067,59 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const sender = current.name || 'WebUser';
-    const message = data && typeof data.message === 'string' ? data.message.trim() : '';
-    const image = data && typeof data.image === 'string' ? data.image : '';
+    if (!data || typeof data !== 'object') return;
+
+    const sender = sanitizePlainText(current.name || 'WebUser', 24) || 'WebUser';
+    const message = sanitizePlainText(data.message, MAX_MESSAGE_LENGTH);
+    const image = sanitizeImageDataUrl(data.image);
     if (!message && !image) return;
 
     broadcastMessage({
       type: 'chat',
       sender,
+      senderSocketId: socket.id,
       message,
       image,
     });
+  });
+
+  socket.on('webrtc-offer', (payload = {}) => {
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined) return;
+    if (!payload.to || !payload.offer) return;
+    io.to(payload.to).emit('webrtc-offer', {
+      from: socket.id,
+      callerName: current.name || payload.callerName || 'WebUser',
+      offer: payload.offer,
+    });
+  });
+
+  socket.on('webrtc-answer', (payload = {}) => {
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined) return;
+    if (!payload.to || !payload.answer) return;
+    io.to(payload.to).emit('webrtc-answer', {
+      from: socket.id,
+      answer: payload.answer,
+    });
+  });
+
+  socket.on('webrtc-ice', (payload = {}) => {
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined) return;
+    if (!payload.to || !payload.candidate) return;
+    io.to(payload.to).emit('webrtc-ice', {
+      from: socket.id,
+      candidate: payload.candidate,
+    });
+  });
+
+  socket.on('end-call', (payload = {}) => {
+    const current = onlineWebUsers.get(socket.id);
+    if (!current || !current.joined) return;
+    if (payload && payload.to) {
+      io.to(payload.to).emit('end-call', { from: socket.id });
+    }
   });
 
   socket.on('kick_user', (targetId) => {
@@ -1073,79 +1149,52 @@ io.on('connection', (socket) => {
         type: 'system',
         message: `${targetName} was removed by Admin`,
       });
-      setTimeout(() => targetSocket.disconnect(true), 150);
+      targetSocket.disconnect(true);
     }
-  });
-
-  socket.on('webrtc-offer', ({ to, callerName, offer }) => {
-    const current = onlineWebUsers.get(socket.id);
-    if (!current || !current.joined || !to || !offer) return;
-    io.to(to).emit('webrtc-offer', {
-      from: socket.id,
-      callerName: callerName || current.name || 'Someone',
-      offer,
-    });
-  });
-
-  socket.on('webrtc-answer', ({ to, answer }) => {
-    const current = onlineWebUsers.get(socket.id);
-    if (!current || !current.joined || !to || !answer) return;
-    io.to(to).emit('webrtc-answer', {
-      from: socket.id,
-      answer,
-    });
-  });
-
-  socket.on('webrtc-ice', ({ to, candidate }) => {
-    const current = onlineWebUsers.get(socket.id);
-    if (!current || !current.joined || !to || !candidate) return;
-    io.to(to).emit('webrtc-ice', {
-      from: socket.id,
-      candidate,
-    });
-  });
-
-  socket.on('end-call', ({ to }) => {
-    const current = onlineWebUsers.get(socket.id);
-    if (!current || !current.joined || !to) return;
-    io.to(to).emit('end-call', { from: socket.id });
   });
 
   socket.on('disconnect', () => {
-    const leftUser = onlineWebUsers.get(socket.id);
-    if (leftUser && leftUser.joined) {
-      onlineWebUsers.delete(socket.id);
-      emitOnlineUsers();
+    const existing = onlineWebUsers.get(socket.id);
+    onlineWebUsers.delete(socket.id);
+    emitOnlineUsers();
+    if (existing && existing.joined) {
       broadcastMessage({
         type: 'system',
-        message: `${leftUser.name} left the chat`,
+        message: `${existing.name} left the chat`,
       });
-    } else {
-      onlineWebUsers.delete(socket.id);
     }
   });
 });
 
-// Optional local UDP discovery/peer listener
+// Optional UDP peer listener
 const udpSocket = dgram.createSocket('udp4');
-udpSocket.on('message', (msg, rinfo) => {
-  try {
-    const parsed = JSON.parse(msg.toString());
-    if (parsed && parsed.type === 'announce') {
-      const key = `${rinfo.address}:${parsed.port || rinfo.port}`;
-      udpPeers.set(key, {
-        address: rinfo.address,
-        port: parsed.port || rinfo.port,
-        name: parsed.name || key,
-      });
-      emitOnlineUsers();
-    }
-  } catch (_) {}
-});
 udpSocket.on('error', () => {});
-udpSocket.bind(0);
+udpSocket.on('message', (msg, rinfo) => {
+  const key = `${rinfo.address}:${rinfo.port}`;
+  const text = msg.toString('utf8').trim();
+  if (!text) return;
 
-server.listen(PORT, HOST, () => {
+  if (!udpPeers.has(key)) {
+    udpPeers.set(key, {
+      address: rinfo.address,
+      port: rinfo.port,
+      name: `UDP-${rinfo.port}`,
+    });
+    emitOnlineUsers();
+  }
+
+  broadcastMessage({
+    type: 'chat',
+    sender: udpPeers.get(key).name,
+    message: text,
+  });
+});
+
+udpSocket.bind(Number(PORT) + 1, HOST, () => {
+  console.log(`UDP listener running on ${HOST}:${Number(PORT) + 1}`);
+});
+
+server.listen(Number(PORT), HOST, () => {
   console.log(`${hostName} server running on http://${HOST}:${PORT}`);
 });
 
@@ -1153,6 +1202,7 @@ const rl = readline.createInterface({
   input: process.stdin,
   output: process.stdout,
 });
+
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
